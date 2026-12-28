@@ -1,0 +1,13 @@
+[package]
+name = "fleko-red"
+version = "2.0.0"
+edition = "2024"
+description = "Todo lo que Fleko envía o consulta por internet"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# rustls y los certificados raíz de Mozilla dentro; sin cookies ni compresión.
+ureq = { version = "3", default-features = false, features = ["rustls"] }

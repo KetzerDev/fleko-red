@@ -1,0 +1,10 @@
+{
+  "version": "2.0.0",
+  "canal": "store",
+  "windows": "11",
+  "grafica": "NVIDIA",
+  "semanas_de_uso": "5-12",
+  "clips": "11-50",
+  "tareas": { "avanzado": "1-2", "comprimir": "1-2", "recortar": "3-10" },
+  "errores": { "clips.error.start_failed": "1-2" }
+}
