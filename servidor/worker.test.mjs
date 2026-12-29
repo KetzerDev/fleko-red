@@ -147,11 +147,28 @@ test('la limpieza se repite cada día aunque el servidor no se reinicie', async 
 
 test('cada día cabe un número de informes', async () => {
   const { db, post } = await server();
-  for (let i = 0; i < 100; i++) assert.equal((await post('/api/informe', { texto: report })).status, 201);
-  assert.equal((await post('/api/informe', { texto: report })).status, 503);
+  const from = (i) => ({ 'CF-Connecting-IP': `198.51.100.${i}` });
+  for (let i = 0; i < 100; i++) assert.equal((await post('/api/informe', { texto: report }, from(i))).status, 201);
+  assert.equal((await post('/api/informe', { texto: report }, from(200))).status, 503);
   // Los recuentos llevan su propia cuenta.
   assert.equal((await post('/api/recuento', example)).status, 204);
   assert.deepEqual(db.all('SELECT que, total FROM red_dias ORDER BY que'), [{ que: 'informe', total: 100 }, { que: 'recuento', total: 1 }]);
+});
+
+test('una sola conexión no gasta los informes de todos', async () => {
+  const { db, post } = await server();
+  const send = async (ip, path = '/api/informe', body = { texto: report }) => (await post(path, body, { 'CF-Connecting-IP': ip })).status;
+  for (let i = 0; i < 5; i++) assert.equal(await send('203.0.113.7'), 201);
+  assert.equal(await send('203.0.113.7'), 429);
+  assert.equal(await send('203.0.113.8'), 201);
+  // Los recuentos van aparte.
+  assert.equal(await send('203.0.113.7', '/api/recuento', example), 204);
+  // La misma casa con otra dirección IPv6.
+  for (let i = 1; i <= 5; i++) assert.equal(await send(`2001:db8:1:2::${i}`), 201);
+  assert.equal(await send('2001:db8:1:2:3:4:5:6'), 429);
+  assert.equal(await send('2001:db8:1:3::1'), 201);
+  // Lo rechazado no cuenta en el día de todos, ni queda nada de quién era.
+  assert.deepEqual(db.all("SELECT total FROM red_dias WHERE que='informe'"), [{ total: 12 }]);
 });
 
 test('sin base de datos no se pierde en silencio: Fleko lo sabe', async () => {

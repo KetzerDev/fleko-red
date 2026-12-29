@@ -16,9 +16,10 @@ const ONE_OF = {
 };
 const TASKS = ["recortar","comprimir","convertir","extraer","audio","unir","rotar","avanzado","otra"];
 // `bytes`: lo más que puede ocupar uno. `perDay`: cuántos caben al día, para que nadie llene la base.
+// `each`: cuántos admite de una misma conexión al día, para que una sola no gaste los de todos.
 const APP = {
-  "/api/informe": {what:"informe", bytes:40000, perDay:100, read:readReport},
-  "/api/recuento": {what:"recuento", bytes:3000, perDay:5000, read:readWeekly}
+  "/api/informe": {what:"informe", bytes:40000, perDay:100, each:5, read:readReport},
+  "/api/recuento": {what:"recuento", bytes:3000, perDay:5000, each:20, read:readWeekly}
 };
 const TABLES = [
   "CREATE TABLE IF NOT EXISTS informes (codigo TEXT PRIMARY KEY, dia TEXT, texto TEXT)",
@@ -60,7 +61,23 @@ async function withTables(db,run) {
     return await run();
   }
 }
-async function takeFromApp({what,bytes,perDay,read},req,env) {
+// Cuántos ha mandado hoy cada conexión. Solo en la memoria de este servidor, que se vacía sola, y en vez de
+// la IP, un resumen con una clave al azar que no sale de aquí. No se escribe en ningún sitio.
+let seen = {day:"",salt:"",sent:new Map()};
+async function tooMany(req,what,each,day) {
+  const ip = req.headers.get("CF-Connecting-IP");
+  if (!ip) return false;
+  if (seen.day !== day || seen.sent.size > 20000) seen = {day,salt:crypto.randomUUID(),sent:new Map()};
+  const now = seen;
+  // Una casa con IPv6 tiene muchas direcciones: cuenta el principio, que es el mismo.
+  const from = ip.includes(":") ? ip.split("::")[0].split(":").slice(0,4).join(":") : ip;
+  const hash = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(now.salt+what+from));
+  const key = new Uint8Array(hash).join();
+  const sent = (now.sent.get(key) || 0)+1;
+  now.sent.set(key,sent);
+  return sent > each;
+}
+async function takeFromApp({what,bytes,perDay,each,read},req,env) {
   const reply = (status,data,more) => new Response(data ? JSON.stringify(data) : null,{status,headers:{
     "Cache-Control":"no-store","X-Content-Type-Options":"nosniff",
     ...(data && {"Content-Type":"application/json"}),...more}});
@@ -76,6 +93,7 @@ async function takeFromApp({what,bytes,perDay,read},req,env) {
   if (!db) return reply(503);
   try {
     const day = madridDay();
+    if (await tooMany(req,what,each,day)) return reply(429);
     const room = await withTables(db,() => db.prepare(
       "INSERT INTO red_dias (dia,que,total) VALUES (?1,?2,1) ON CONFLICT(dia,que) DO UPDATE SET total=total+1 WHERE total<?3 RETURNING total"
     ).bind(day,what,perDay).first());
