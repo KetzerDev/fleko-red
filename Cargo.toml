@@ -3,7 +3,7 @@ name = "fleko-red"
 version = "2.0.0"
 edition = "2024"
 description = "Todo lo que Fleko envía o consulta por internet"
-license = "GPL-3.0-only"
+license = "MPL-2.0"
 publish = false
 
 [dependencies]
