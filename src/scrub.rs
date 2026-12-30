@@ -2,7 +2,8 @@
 
 /// Quita de un texto libre (los mensajes de pánico) todo lo que pueda llevar
 /// datos de la persona: rutas (de unidad, de red o con `/`, aunque lleven espacios
-/// o paréntesis: se corta hasta las comillas o el final de la línea) y después los
+/// o paréntesis: se corta hasta las comillas o el final de la línea; el apóstrofo de
+/// «O'Brien» no es una comilla) y después los
 /// nombres dados (`private`: usuario, equipo, carpeta personal). Función pura.
 pub fn scrub(text: &str, private: &[&str]) -> String {
     let chars: Vec<char> = text.chars().collect();
@@ -19,11 +20,13 @@ pub fn scrub(text: &str, private: &[&str]) -> String {
         // comillas, `=`, `:`, `[`, `~`, otra barra (`file:///home/…`, `//servidor/…`)…
         let unix = chars[i] == '/'
             && i + 1 < chars.len()
-            && chars[i + 1].is_alphanumeric()
+            && (chars[i + 1].is_alphanumeric() || matches!(chars[i + 1], '.' | '_' | '('))
             && (i == 0 || !chars[i - 1].is_alphanumeric());
-        if drive || unc || unix {
+        // `Vídeos\boda.mp4`, `%USERPROFILE%\…`: de una ruta relativa queda, como mucho, el principio.
+        let relative = chars[i] == '\\' && chars.get(i + 1).is_some_and(|c| !c.is_whitespace());
+        if drive || unc || unix || relative {
             clean.push_str("<ruta>");
-            while i < chars.len() && !matches!(chars[i], '"' | '\'' | '\n' | '`' | '»') {
+            while i < chars.len() && !ends_path(&chars, i) {
                 i += 1;
             }
             continue;
@@ -35,6 +38,11 @@ pub fn scrub(text: &str, private: &[&str]) -> String {
         clean = replace_ignore_case(&clean, word, "<privado>");
     }
     clean
+}
+
+fn ends_path(chars: &[char], i: usize) -> bool {
+    let letter_next = chars.get(i + 1).is_some_and(|c| c.is_alphanumeric());
+    matches!(chars[i], '"' | '\n' | '`' | '»') || (chars[i] == '\'' && !letter_next)
 }
 
 fn replace_ignore_case(text: &str, word: &str, with: &str) -> String {
@@ -100,6 +108,24 @@ mod tests {
                 assert!(!clean.contains(bad), "«{bad}» en «{clean}»");
             }
         }
+        // Con apóstrofo, relativas y carpetas ocultas.
+        for text in [
+            r"C:\Users\O'Teresa\Videos\boda.mp4",
+            r"falla C:\Users\tere\Cumple d'en Pau\boda.mp4",
+            r"%USERPROFILE%\Videos\boda.mp4",
+            r"..\nas\boda.mp4",
+            r"\Users\teresa\boda.mp4",
+            "~/.config/fleko/boda.json",
+            "/_nas/boda.mp4",
+        ] {
+            let clean = scrub(text, &private);
+            for bad in ["eresa", "boda", "Pau", "nas", "Users"] {
+                assert!(!clean.contains(bad), "«{bad}» en «{clean}»");
+            }
+        }
+        // Lo que sigue a una ruta entre comillas simples se conserva.
+        let quoted = r"no abre 'C:\v\a.mp4' desde ayer";
+        assert_eq!(scrub(quoted, &private), "no abre '<ruta>' desde ayer");
         // Una barra entre palabras no es una ruta.
         let plain = "a 60 km/h y/o 24/7, con 1/2 de calidad";
         assert_eq!(scrub(plain, &private), plain);
