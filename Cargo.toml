@@ -11,3 +11,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # rustls y los certificados raíz de Mozilla dentro; sin cookies ni compresión.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Comprueba la firma de cada parche. Es la que ya usa rustls por dentro: no añade nada.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }

@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Informe | Solo al pulsar «Enviar» | El texto que ves en pantalla |
 | Recuento semanal | Solo si dices que sí | [Esto](tests/recuento.json), en tramos y sin identificador |
-| Aviso de versión | Una vez por semana, si instalaste desde la web; se puede apagar | Nada: lee un número de versión |
+| Actualizaciones automáticas | Una vez al día, solo en Windows y si instalaste desde la web; se pueden apagar | Nada: lee la última versión y, si es nueva, baja su instalador firmado |
 
 Tus vídeos, clips y voces no salen de tu PC si tú no los mandas.
 
@@ -19,10 +19,12 @@ En Windows, la ventana de Fleko se dibuja con WebView2, una pieza de Microsoft q
 ## Dónde mirar
 
 - `src/lib.rs`: las reglas y cuándo toca cada cosa.
+- `src/update.rs`: qué actualización vale, cómo se comprueba y cuándo se instala.
 - `src/weekly.rs`: qué lleva el recuento.
 - `src/scrub.rs`: qué se borra de lo que escribes en un informe.
 - `src/http.rs`: lo único que abre una conexión.
 - `servidor/worker.js`: qué admite el servidor, qué guarda y cuándo lo borra.
+- `scripts/firmar-parche.mjs`: cómo se firma una actualización. La clave privada no está aquí.
 
 Fleko 2.0 lleva estas mismas reglas dentro de su propio código. Este repositorio las saca aparte para que se puedan leer y probar; la aplicación aún no lo usa como biblioteca.
 
@@ -30,7 +32,7 @@ Fleko 2.0 lleva estas mismas reglas dentro de su propio código. Este repositori
 
 ```
 cargo test
-node --test servidor/worker.test.mjs
+node --test servidor/worker.test.mjs tests/parche.test.mjs
 ```
 
 Hace falta Rust 1.88 o posterior y Node 24. Las pruebas no salen a internet.

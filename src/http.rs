@@ -1,7 +1,8 @@
 //! Lo único de Fleko que abre una conexión. Sin cookies, sin seguir redirecciones y sin decir quién
 //! pregunta: la petición lleva «Fleko» como programa, sin versión ni sistema.
 
-use std::io::ErrorKind;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
 use ureq::{Agent, Error, Proxy, Timeout};
@@ -9,6 +10,10 @@ use ureq::{Agent, Error, Proxy, Timeout};
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// Aquí solo llegan una versión o un código.
 const ANSWER_MAX: u64 = 4096;
+/// Un parche, con una conexión lenta.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
+/// Entre trozo y trozo de 64 KB: como mucho 1,5 MB por segundo, para no molestar a quien juega.
+const BREATH: Duration = Duration::from_millis(40);
 
 #[derive(Debug)]
 pub struct Failed {
@@ -29,6 +34,64 @@ pub fn post(site: &str, path: &str, json: &str) -> Result<String, Failed> {
     )
 }
 
+/// Baja a `file` un archivo de `size` bytes justos. Se corta en cuanto `stop` lo diga.
+pub fn download(
+    site: &str,
+    path: &str,
+    size: u64,
+    file: &mut File,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), Failed> {
+    let cut = Failed {
+        may_have_arrived: false,
+    };
+    let failed = |_| Failed {
+        may_have_arrived: false,
+    };
+    let mut response = agent(site)
+        .get(format!("{site}{path}"))
+        .config()
+        .timeout_global(Some(DOWNLOAD_TIMEOUT))
+        .timeout_connect(Some(TIMEOUT))
+        .timeout_recv_response(Some(TIMEOUT))
+        .build()
+        .call()
+        .and_then(only_success)
+        .map_err(|error| Failed {
+            may_have_arrived: may_have_arrived(&error),
+        })?;
+    // Un byte de más ya sobra: así se nota sin bajar el resto.
+    let mut body = response.body_mut().as_reader().take(size + 1);
+    let mut chunk = vec![0; 64 * 1024];
+    let mut total = 0;
+    loop {
+        let n = body.read(&mut chunk).map_err(failed)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&chunk[..n]).map_err(failed)?;
+        total += n as u64;
+        if stop() {
+            return Err(cut);
+        }
+        std::thread::sleep(BREATH);
+    }
+    if total != size {
+        return Err(cut);
+    }
+    file.sync_all().map_err(failed)
+}
+
+/// Una redirección tampoco vale: solo se habla con quien se ha pedido.
+fn only_success(
+    response: ureq::http::Response<ureq::Body>,
+) -> Result<ureq::http::Response<ureq::Body>, Error> {
+    match response.status() {
+        status if status.is_success() => Ok(response),
+        status => Err(Error::StatusCode(status.as_u16())),
+    }
+}
+
 fn agent(site: &str) -> Agent {
     let real = site.starts_with("https://");
     Agent::config_builder()
@@ -46,11 +109,7 @@ fn agent(site: &str) -> Agent {
 
 fn answer(response: Result<ureq::http::Response<ureq::Body>, Error>) -> Result<String, Failed> {
     response
-        // Una redirección tampoco vale: solo se habla con fleko.dev.
-        .and_then(|r| match r.status() {
-            status if status.is_success() => Ok(r),
-            status => Err(Error::StatusCode(status.as_u16())),
-        })
+        .and_then(only_success)
         .and_then(|mut r| {
             r.body_mut()
                 .with_config()
@@ -94,6 +153,11 @@ pub mod test_server {
     impl Server {
         /// Contesta siempre lo mismo. Con `status` 0 corta sin contestar.
         pub fn start(status: u16, body: &'static str) -> Self {
+            Server::start_with(status, vec![("", body.to_owned())])
+        }
+
+        /// Contesta con el primero cuya ruta empiece así.
+        pub fn start_with(status: u16, files: Vec<(&'static str, String)>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let site = format!("http://{}", listener.local_addr().unwrap());
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -117,7 +181,12 @@ pub mod test_server {
                     let mut content = vec![0; length];
                     reader.read_exact(&mut content).unwrap();
                     request.push_str(&format!("\r\n{}", String::from_utf8(content).unwrap()));
+                    let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
                     log.lock().unwrap().push(request);
+                    let body = files
+                        .iter()
+                        .find(|(start, _)| path.starts_with(start))
+                        .map_or("", |(_, body)| body);
                     if status != 0 {
                         let _ = write!(
                             stream,

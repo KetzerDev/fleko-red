@@ -1,7 +1,8 @@
 //! Todo lo que Fleko envía o consulta por internet. Nada más de Fleko se conecta.
 //!
-//! - **Aviso de versión nueva** ([`VERSION_FILE`]): lee un archivo de fleko.dev una vez por semana y
-//!   compara aquí. Solo en la versión de la web, encendido con aviso. No descarga ni instala nada.
+//! - **Actualizaciones** ([`VERSION_FILE`] y [`DOWNLOADS`]): lee un archivo de fleko.dev una vez al día y
+//!   compara aquí. Si hay versión nueva, baja su instalador, comprueba la firma y lo abre al cerrar
+//!   Fleko. Solo en Windows y en la versión de la web, encendido con aviso. Las reglas, en `update.rs`.
 //! - **Recuento semanal** ([`WEEKLY_PATH`]): tramos de uso, solo tras un sí y como mucho uno por semana.
 //! - **Enviar informe** ([`REPORT_PATH`]): el texto que se ve en pantalla, al pulsar «Enviar».
 //!
@@ -10,7 +11,10 @@
 
 mod http;
 pub mod scrub;
+pub mod update;
 pub mod weekly;
+
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -19,13 +23,19 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetSettings {
-    /// Aviso de versión nueva: encendido de serie, solo en la versión de la web.
+    /// Actualizaciones: encendidas de serie, solo en la versión de la web.
     pub update: bool,
     /// Cuándo se contó en pantalla que existe. Hasta un día después no se conecta.
     pub update_told_at: u64,
     pub update_checked_at: u64,
-    /// La versión que dijo fleko.dev; vacía, ninguna (o la persona cerró el aviso).
+    /// La versión que dijo fleko.dev; vacía, ninguna.
     pub update_latest: String,
+    /// La versión cuyo aviso se cerró: no se vuelve a enseñar.
+    pub update_dismissed: String,
+    /// El parche bajado, que se instala al cerrar Fleko.
+    pub update_patch: update::Patch,
+    /// La última versión que se intentó instalar: cada una, una sola vez.
+    pub update_tried: String,
     /// Recuento semanal: apagado hasta un sí.
     pub weekly: bool,
     /// Veces que se ha dicho que no. Con dos no se pregunta más.
@@ -43,6 +53,9 @@ impl Default for NetSettings {
             update_told_at: 0,
             update_checked_at: 0,
             update_latest: String::new(),
+            update_dismissed: String::new(),
+            update_patch: update::Patch::default(),
+            update_tried: String::new(),
             weekly: false,
             weekly_refusals: 0,
             weekly_refused_at: 0,
@@ -60,7 +73,9 @@ pub trait Keep {
 }
 
 const SITE: &str = "https://fleko.dev";
-/// `{"version":"2.0.0"}`.
+/// De aquí salen los instaladores.
+pub const DOWNLOADS: &str = "https://descargas.fleko.dev";
+/// La última versión y, firmado, cuál es su instalador.
 pub const VERSION_FILE: &str = "/version.json";
 pub const WEEKLY_PATH: &str = "/api/recuento";
 pub const REPORT_PATH: &str = "/api/informe";
@@ -80,12 +95,12 @@ const REPORT_MAX: usize = 16_000;
 // ---- Cuándo toca (puro) ----
 
 /// Toca mirar la versión: está encendido, se contó hace al menos un día (da tiempo a apagarlo) y hace
-/// una semana de la última vez.
+/// otro de la última vez.
 fn update_due(net: &NetSettings, now: u64) -> bool {
     net.update
         && net.update_told_at != 0
         && now >= net.update_told_at.saturating_add(DAY)
-        && now >= net.update_checked_at.saturating_add(WEEK)
+        && now >= net.update_checked_at.saturating_add(DAY)
 }
 
 fn weekly_due(net: &NetSettings, now: u64) -> bool {
@@ -129,7 +144,7 @@ fn version_numbers(text: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(version)
 }
 
-/// Lo que dice `version.json`, si es una versión.
+/// La versión que dice `version.json`.
 fn read_version(text: &str) -> Option<String> {
     let json: serde_json::Value = serde_json::from_str(text).ok()?;
     let numbers = version_numbers(json.get("version")?.as_str()?)?;
@@ -175,41 +190,71 @@ pub fn site_for(identifier: &str, test: Option<&str>) -> Option<String> {
 
 // ---- Lo que toca, hecho ----
 
-/// Hace lo que toque ahora; Fleko lo llama cada hora. Con todo apagado no se conecta. `from_web`: esta
-/// copia se instaló desde la web, y no la actualiza ninguna tienda.
+/// Con qué se actualiza esta copia.
+pub struct Updating<'a> {
+    /// Esta versión.
+    pub current: &'a str,
+    /// [`update::KEY`]. Las copias de pruebas llevan otra.
+    pub key: &'a str,
+    /// Dónde se guarda el parche. `None` si no la puso el instalador: solo se avisa.
+    pub folder: Option<&'a Path>,
+    /// Se está grabando o exportando: la descarga se corta.
+    pub busy: &'a dyn Fn() -> bool,
+}
+
+/// Hace lo que toque ahora; Fleko lo llama cada hora. Con todo apagado no se conecta. `updating`: `None`
+/// en Linux y en la copia de la Store, que no miran si hay versión nueva.
 pub fn look(
     settings: &impl Keep,
     site: &str,
-    from_web: bool,
+    updating: Option<&Updating>,
     now: u64,
     weekly_text: impl FnOnce(&NetSettings) -> String,
 ) {
-    if from_web {
-        check_version(settings, site, now);
+    // Grabando o exportando no se baja nada: se mira dentro de una hora.
+    if let Some(with) = updating.filter(|with| !(with.busy)()) {
+        check_version(settings, site, now, with);
     }
     send_weekly(settings, site, now, weekly_text);
 }
 
-fn check_version(settings: &impl Keep, site: &str, now: u64) {
+fn check_version(settings: &impl Keep, site: &str, now: u64, with: &Updating) {
     if !update_due(&settings.get(), now) {
         return;
     }
     // Si no se puede apuntar en disco, no se mira: al arrancar otra vez no constaría y se miraría en
-    // cada arranque, no una vez por semana.
+    // cada arranque, no una vez al día.
     if !settings.change(|s| s.update_checked_at = now).1 {
         return;
     }
-    match http::get(site, VERSION_FILE) {
-        Ok(text) => {
-            if let Some(version) = read_version(&text) {
-                settings.change(|s| s.update_latest = version);
-            }
+    // Sin conexión, mañana.
+    let Ok(text) = http::get(site, VERSION_FILE) else {
+        return;
+    };
+    let Some(version) = read_version(&text) else {
+        return;
+    };
+    // Una copia de pruebas lo baja del mismo servidor de este equipo.
+    let downloads = if site == SITE { DOWNLOADS } else { site };
+    let tried = settings.get().update_tried;
+    let patch = with.folder.and_then(|folder| {
+        let patch = update::read(&text, with.key, with.current).filter(|p| p.version != tried);
+        let patch = patch.filter(|p| update::download(downloads, p, folder, with.busy));
+        if patch.is_none() {
+            // Retirado, sin firmar o cortado: lo que hubiera bajado ya no vale.
+            update::forget(folder);
         }
-        // Sin conexión: mañana, no dentro de una hora.
-        Err(_) => {
-            settings.change(|s| s.update_checked_at = tomorrow(now));
+        patch
+    });
+    let cut = patch.is_none() && (with.busy)();
+    settings.change(|s| {
+        if cut {
+            // Se ha empezado a grabar: otra vez en la próxima hora, no mañana.
+            s.update_checked_at = 0;
         }
-    }
+        s.update_latest = version;
+        s.update_patch = patch.unwrap_or_default();
+    });
 }
 
 /// Se apunta como enviado antes de enviarlo: si algo se corta a medias, falta un recuento; nunca
@@ -254,7 +299,7 @@ pub fn send_report(site: &str, message: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const NOW: u64 = 1_800_000_000;
@@ -282,15 +327,15 @@ mod tests {
     }
 
     #[test]
-    fn the_version_is_looked_up_a_day_after_telling_it_and_then_weekly() {
+    fn the_version_is_looked_up_a_day_after_telling_it_and_then_daily() {
         assert!(update_due(&told(), NOW));
         assert!(!update_due(&told(), NOW - 1));
         let checked = NetSettings {
             update_checked_at: NOW,
             ..told()
         };
-        assert!(!update_due(&checked, NOW + WEEK - 1));
-        assert!(update_due(&checked, NOW + WEEK));
+        assert!(!update_due(&checked, NOW + DAY - 1));
+        assert!(update_due(&checked, NOW + DAY));
     }
 
     #[test]
@@ -401,7 +446,7 @@ mod tests {
     use super::http::test_server::Server;
 
     /// Unos ajustes en memoria. `saves`: si dice que los ha podido guardar.
-    struct Memory {
+    pub struct Memory {
         net: std::sync::Mutex<NetSettings>,
         saves: bool,
     }
@@ -416,15 +461,33 @@ mod tests {
         }
     }
 
-    fn store(net: NetSettings) -> Memory {
+    pub fn store(net: NetSettings) -> Memory {
         Memory {
             net: std::sync::Mutex::new(net),
             saves: true,
         }
     }
 
+    /// Una copia que no puso el instalador: solo avisa.
     fn look_at(store: &Memory, site: &str, now: u64) {
-        look(store, site, true, now, |_| "{}".to_owned());
+        look_with(store, site, now, "", None, &|| false);
+    }
+
+    fn look_with(
+        store: &Memory,
+        site: &str,
+        now: u64,
+        key: &str,
+        folder: Option<&Path>,
+        busy: &dyn Fn() -> bool,
+    ) {
+        let with = Updating {
+            current: "2.0.0",
+            key,
+            folder,
+            busy,
+        };
+        look(store, site, Some(&with), now, |_| "{}".to_owned());
     }
 
     #[test]
@@ -459,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn with_everything_on_there_is_one_of_each_per_week() {
+    fn with_everything_on_there_is_a_look_a_day_and_a_count_a_week() {
         let server = Server::start(200, r#"{"version":"2.0.1"}"#);
         let store = store(NetSettings {
             weekly: true,
@@ -469,20 +532,11 @@ mod tests {
         for hour in 0..=7 * 24 {
             look_at(&store, &server.site, NOW + hour * 3600);
         }
-        let lines: Vec<String> = server
-            .requests()
-            .iter()
-            .map(|r| r.lines().next().unwrap_or_default().to_owned())
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                "GET /version.json HTTP/1.1",
-                "POST /api/recuento HTTP/1.1",
-                "GET /version.json HTTP/1.1",
-                "POST /api/recuento HTTP/1.1"
-            ]
-        );
+        let requests = server.requests();
+        let count = |start: &str| requests.iter().filter(|r| r.starts_with(start)).count();
+        assert_eq!(count("GET /version.json "), 8);
+        assert_eq!(count("POST /api/recuento "), 2);
+        assert_eq!(requests.len(), 10);
         assert_eq!(store.get().update_latest, "2.0.1");
     }
 
@@ -499,6 +553,57 @@ mod tests {
         }
         assert_eq!(server.requests().len(), 4);
         assert_eq!(store.get().update_latest, "");
+    }
+
+    #[test]
+    fn a_copy_from_the_store_never_looks_for_a_version() {
+        let server = Server::start(200, r#"{"version":"9.9.9"}"#);
+        look(&store(told()), &server.site, None, NOW, |_| "{}".to_owned());
+        assert_eq!(server.requests(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_patch_is_downloaded_once_and_thrown_away_if_it_is_withdrawn() {
+        let (patch, key) = update::tests::signed("2.0.1", b"parche");
+        let offer = serde_json::to_string(&patch).unwrap();
+        let store = store(told());
+        let folder = std::env::temp_dir().join(format!("fleko-red-parche-{}", std::process::id()));
+        let file = folder.join(patch.file_name());
+        let good = Server::start_with(
+            200,
+            vec![("/version.json", offer), ("/Fleko_", "parche".into())],
+        );
+        let look = |site: &str, day: u64, busy: &dyn Fn() -> bool| {
+            look_with(&store, site, NOW + day * DAY, &key, Some(&folder), busy);
+        };
+        // Grabando, ni se mira.
+        look(&good.site, 0, &|| true);
+        assert_eq!(good.requests(), Vec::<String>::new());
+        // Se empieza a grabar a media descarga: no queda nada y se vuelve a mirar sin esperar a mañana.
+        let asked = std::cell::Cell::new(0);
+        look(&good.site, 0, &|| asked.replace(asked.get() + 1) > 0);
+        assert!(!file.exists());
+        assert_eq!(store.get().update_checked_at, 0);
+        look(&good.site, 0, &|| false);
+        look(&good.site, 1, &|| false);
+        assert!(file.exists());
+        assert_eq!(store.get().update_patch, patch);
+        let downloads = good.requests();
+        let downloads = downloads.iter().filter(|r| r.starts_with("GET /Fleko_"));
+        // La cortada y la buena.
+        assert_eq!(downloads.count(), 2);
+        // Se retira: la web vuelve a decir la versión de antes.
+        let back = Server::start(200, r#"{"version":"2.0.0"}"#);
+        look(&back.site, 2, &|| false);
+        assert!(!file.exists());
+        assert!(update::waiting(&store.get(), "2.0.0").is_none());
+        assert_eq!(newer(&store.get().update_latest, "2.0.0"), None);
+        // Intentada y fallida: se avisa, pero no se baja otra vez.
+        store.change(|s| s.update_tried = "2.0.1".into());
+        look(&good.site, 3, &|| false);
+        assert!(!file.exists());
+        assert_eq!(store.get().update_latest, "2.0.1");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
